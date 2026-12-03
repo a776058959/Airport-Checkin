@@ -524,24 +524,25 @@ class CheckinClient:
             log("  人机验证未通过")
             return False
 
+        # 门禁用的 cookie 只有 5 秒有效期，pass_waf 里拿到的那份到这里基本已经失效，
+        # 而且 requests 与裸 socket 两套连接状态不能混用。所以这里清掉残留状态，
+        # 让 _uam_fetch 从头走一遍完整的门禁循环。
+        self._uam_jar = None
+
         for attempt in range(1, tries + 1):
             # Edge Node 门禁对每次 GET 都可能重新发起，所以这里统一走 _uam_fetch，
             # 它内部会边过门禁边取页面，直到拿到非门禁内容。
-            if self._uam_jar is not None:
-                status, headers, landing = self._uam_fetch("/")
-                location = None
-                for ln in headers:
-                    if ln.lower().startswith("location:"):
-                        location = ln.split(":", 1)[1].strip()
-                        break
-                code = 0
-                mm = re.match(r"HTTP/\d\.\d\s+(\d+)", status or "")
-                if mm:
-                    code = int(mm.group(1))
-                resp = _UamResp(text=landing, status_code=code, location=location)
-            else:
-                resp = self._request("GET", self.base_url + "/", "GET landing")
-
+            status, headers, landing = self._uam_fetch("/", retries=40)
+            location = None
+            for ln in headers:
+                if ln.lower().startswith("location:"):
+                    location = ln.split(":", 1)[1].strip()
+                    break
+            code = 0
+            mm = re.match(r"HTTP/\d\.\d\s+(\d+)", status or "")
+            if mm:
+                code = int(mm.group(1))
+            resp = _UamResp(text=landing, status_code=code, location=location)
             location = resp.headers.get("Location")
             if location and resp.status_code in (301, 302, 303, 307):
                 target = urljoin(self.base_url + "/", location).rstrip("/")
@@ -553,37 +554,29 @@ class CheckinClient:
             # 落地页的 continue 表单
             nonce = RE_PAGE_NONCE.search(resp.text or "")
             if not nonce:
-                log("  落地页: 没找到 nonce，也没找到跳转")
+                snippet = (resp.text or "")[:160].replace("\n", " ")
+                log(f"  落地页: 没找到 nonce，也没找到跳转"
+                    f"（status={resp.status_code} len={len(resp.text or '')} "
+                    f"门禁页={'ui-uam-box' in (resp.text or '')}）")
+                if snippet:
+                    log(f"  落地页内容: {snippet}")
                 return False
 
-            if self._uam_jar is not None:
-                status, headers, _ = self._uam_fetch(
-                    "/", "POST",
-                    extra=["Content-Type: application/x-www-form-urlencoded",
-                           f"Origin: {self.base_url}",
-                           f"Referer: {self.base_url}/"],
-                    body=f"action=continue&nonce={nonce.group(1)}",
-                )
-                loc = None
-                for ln in headers:
-                    if ln.lower().startswith("location:"):
-                        loc = ln.split(":", 1)[1].strip()
-                        break
-                mm = re.match(r"HTTP/\d\.\d\s+(\d+)", status or "")
-                code = int(mm.group(1)) if mm else 0
-                resp = _UamResp(text="", status_code=code, location=loc)
-            else:
-                resp = self._request(
-                    "POST",
-                    self.base_url + "/",
-                    "POST continue",
-                    headers={
-                        "Referer": self.base_url + "/",
-                        "Content-Type": "application/x-www-form-urlencoded",
-                        "Origin": self.base_url,
-                    },
-                    data={"action": "continue", "nonce": nonce.group(1)},
-                )
+            status, headers, _ = self._uam_fetch(
+                "/", "POST",
+                extra=["Content-Type: application/x-www-form-urlencoded",
+                       f"Origin: {self.base_url}",
+                       f"Referer: {self.base_url}/"],
+                body=f"action=continue&nonce={nonce.group(1)}",
+            )
+            loc = None
+            for ln in headers:
+                if ln.lower().startswith("location:"):
+                    loc = ln.split(":", 1)[1].strip()
+                    break
+            mm = re.match(r"HTTP/\d\.\d\s+(\d+)", status or "")
+            code = int(mm.group(1)) if mm else 0
+            resp = _UamResp(text="", status_code=code, location=loc)
             if resp.status_code == 429:
                 log(f"  落地页: continue 被限流（429），第 {attempt}/{tries} 次")
             elif not resp.headers.get("Location"):
