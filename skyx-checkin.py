@@ -395,6 +395,7 @@ class CheckinClient:
                 mm = re.match(r"Set-Cookie:\s*([^=]+)=([^;]*)", line, re.I)
                 if mm:
                     jar[mm.group(1).strip()] = mm.group(2).strip()
+            one.last_raw = (len(buf), is_chunked, len(bt), lines[:6])
             return (lines[0] if lines else ""), lines[1:], bt
 
         empty_streak = 0
@@ -410,11 +411,23 @@ class CheckinClient:
                 if text.strip() or has_loc:
                     self._uam_jar = jar
                     return status, headers, text
-                # 空且无 Location：服务端换发 cookie 的中间态，继续下一轮
+                # 空且无 Location：服务端返回 Content-Length: 0 的中间态。
+                # 实测两种情况会走到这里：
+                #   ① 门禁刚通过、会话还没就绪（几轮内恢复）
+                #   ② 请求打太密被临时限流（实测等 60s 后完全恢复）
+                # 所以做渐进退避：前段快速试，之后拉长间隔，避免把配额打穿。
                 empty_streak += 1
-                if empty_streak <= 3 or empty_streak % 10 == 0:
+                if empty_streak <= 2 or empty_streak % 10 == 0:
                     log(f"    门禁轮 {i+1}: 空 body（{status or '无状态行'}）"
                         f" cookies={sorted(jar)}")
+                if empty_streak >= 10:
+                    log(f"    连续 {empty_streak} 轮空，等 20s 让限流窗口过去")
+                    time.sleep(20)
+                    empty_streak = 0
+                elif empty_streak >= 5:
+                    time.sleep(3)
+                else:
+                    time.sleep(0.35 + empty_streak * 0.25)
                 continue
 
             m_cpk = RE_UAM_CPK.search(text)
@@ -558,7 +571,7 @@ class CheckinClient:
         for attempt in range(1, tries + 1):
             # Edge Node 门禁对每次 GET 都可能重新发起，所以这里统一走 _uam_fetch，
             # 它内部会边过门禁边取页面，直到拿到非门禁内容。
-            status, headers, landing = self._uam_fetch("/", retries=40)
+            status, headers, landing = self._uam_fetch("/", retries=50)
             location = None
             for ln in headers:
                 if ln.lower().startswith("location:"):
