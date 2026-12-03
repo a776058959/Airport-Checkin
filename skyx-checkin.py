@@ -215,6 +215,32 @@ class DirectPass(WafStrategy):
 
 
 # 注册顺序 = 识别优先级。具体特征在前，兜底在后。
+# ===================== 策略注册表 =====================
+#
+# ⚠️ 改这里之前先读 .github/AGENTS.md（本项目的维护规约，不在 README 里）。
+#
+# 要点（完整版见那个文件）：
+#
+#   1. 站点会换防护体系，**永远不要**在这里写 if-else 判断顺序。
+#      识别 → 分发 由 detect_strategy() 做，pass_waf() 只负责调度。
+#
+#   2. 新增一种防护 = 写一个 WafStrategy 子类 + 加进下面 STRATEGIES，
+#      并在 test_skyx.py 的 mock 里加对应模式与断言。**不要改 pass_waf 主干。**
+#      子类必须实现三个方法：
+#        detect(client, resp)  怎么认出这种防护（只读，不要发请求）
+#        solve(client)         怎么过（可以发请求，返回 True/False）
+#        explain(client, resp) 诊断时怎么说明匹配/不匹配的原因
+#
+#   3. 顺序 = 识别优先级：特征越具体的越靠前，兜底型（direct）永远最后。
+#      因为细节策略误判成本低，兜底策略误判会让失败静默变成"成功"。
+#
+#   4. 新增策略的 detect() 必须有区分度。曾踩过两次：
+#        · direct 只判「200 且无 Location」→ 未知防护页被当成无防护放行
+#        · _looks_like_panel 只判「200 + 有 title」→ 未知拦截页被认作面板
+#      凡是"宽松到能容纳未知页面"的判据，都会把真问题掩盖掉。
+#
+#   5. 站点地址不要写死在业务逻辑里，走 BASE_URL 环境变量（DEFAULT_BASE_URL
+#      只是本地调试兜底）。
 STRATEGIES = [
     EdgeNodeUam(),
     GoEdgeSlider(),
