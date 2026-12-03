@@ -372,12 +372,32 @@ class CheckinClient:
             text = buf.decode("utf-8", "replace")
             head, _, bt = text.partition("\r\n\r\n")
             lines = head.split("\r\n")
+            # 处理 chunked：body 形如 "133c\r\n<真正的 html>\r\n0\r\n\r\n"
+            is_chunked = any("transfer-encoding: chunked" in ln.lower() for ln in lines)
+            if is_chunked and bt:
+                parts = []
+                rest = bt
+                while rest:
+                    nl = rest.find("\r\n")
+                    if nl < 0:
+                        break
+                    try:
+                        size = int(rest[:nl].split(";")[0], 16)
+                    except ValueError:
+                        break
+                    if size == 0:
+                        break
+                    chunk = rest[nl + 2:nl + 2 + size]
+                    parts.append(chunk)
+                    rest = rest[nl + 2 + size + 2:]
+                bt = "".join(parts)
             for line in lines:
                 mm = re.match(r"Set-Cookie:\s*([^=]+)=([^;]*)", line, re.I)
                 if mm:
                     jar[mm.group(1).strip()] = mm.group(2).strip()
             return (lines[0] if lines else ""), lines[1:], bt
 
+        empty_streak = 0
         for i in range(retries):
             cookie = "; ".join(f"{k}={v}" for k, v in jar.items()) if jar else ""
             status, headers, text = one(method, path, cookie, extra, body)
@@ -391,6 +411,10 @@ class CheckinClient:
                     self._uam_jar = jar
                     return status, headers, text
                 # 空且无 Location：服务端换发 cookie 的中间态，继续下一轮
+                empty_streak += 1
+                if empty_streak <= 3 or empty_streak % 10 == 0:
+                    log(f"    门禁轮 {i+1}: 空 body（{status or '无状态行'}）"
+                        f" cookies={sorted(jar)}")
                 continue
 
             m_cpk = RE_UAM_CPK.search(text)
@@ -442,9 +466,11 @@ class CheckinClient:
             # Edge Node UA 门禁：先于其它分支判断（它是 HTML 200 + 特定标记）
             if "ui-uam-box" in (resp.text or ""):
                 log("  人机验证: Edge Node UA 校验（ui-uam-box）")
-                if self._uam_fetch("/"):
+                status, headers, page = self._uam_fetch("/")
+                if page:
                     log("  人机验证: Edge Node UA 校验通过")
                     return True
+                log("  人机验证: Edge Node UA 校验未通过（没拿到落地页）")
                 return False
 
             # Cloudflare 挑战：识别出来就直接说明，不浪费后续尝试
