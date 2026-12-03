@@ -48,7 +48,7 @@ UA = (
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 
-DEFAULT_BASE_URL = "https://www.skyxcloud.cc"
+DEFAULT_BASE_URL = "https://cn.skyxcloud.cc"
 DEFAULT_CACHE = ".panel-cache"
 
 # 人机验证页里提取这两个值即可通过 GoEdge WAF 滑动验证码
@@ -57,9 +57,37 @@ RE_NONCE = re.compile(r'setAttribute\("value","(\d+)"\)')
 # 落地页跳转表单里的 nonce
 RE_PAGE_NONCE = re.compile(r'name="nonce"\s+value="([^"]+)"')
 
+# --- Edge Node UA 校验（ui-uam-box 页）---
+# 该页 JS 里三个值与写死格式：
+#   var cpk = "ge_ua_p"
+#   var step = "prev";
+#   var nonce = 5987;
+RE_UAM_CPK = re.compile(r'var\s+cpk\s*=\s*"([^"]+)"')
+RE_UAM_STEP = re.compile(r'var\s+step\s*=\s*"([^"]+)"')
+RE_UAM_NONCE = re.compile(r'var\s+nonce\s*=\s*(\d+)')
+
 
 def log(msg):
     print(msg, flush=True)
+
+
+class _UamResp:
+    """把裸 socket 拿到的响应包成和 requests.Response 近似的接口。
+
+    只实现 skyx-checkin 用到的三个属性：status_code / headers / text。
+    `headers` 支持 .get("Location")（大小写不敏感）。
+    """
+
+    def __init__(self, text="", status_code=0, location=None):
+        self.text = text or ""
+        self.status_code = status_code
+        self._h = {}
+        if location:
+            self._h["Location"] = location
+
+    @property
+    def headers(self):
+        return self._h
 
 
 class PanelCache:
@@ -118,6 +146,8 @@ class CheckinClient:
         self.cache = cache if cache is not None else PanelCache()
         # 过验证后拿到的跳转目标，等真正确认它是面板后才算
         self._pending = None
+        # Edge Node 门禁阶段的 cookie（裸 socket 维持），None 表示还没走过门禁
+        self._uam_jar = None
 
     @staticmethod
     def _new_session():
@@ -126,6 +156,9 @@ class CheckinClient:
             {
                 "User-Agent": UA,
                 "Accept-Language": "zh-CN,zh;q=0.9",
+                "Accept": "text/html,application/xhtml+xml,application/json,*/*;q=0.8",
+                "Accept-Encoding": "identity",
+                "Connection": "close",
             }
         )
         return session
@@ -171,14 +204,55 @@ class CheckinClient:
 
     # ---------- 面板地址探测 ----------
     def _looks_like_panel(self, url):
-        """探测某个地址是不是面板：/auth/login 能出登录表单就算。"""
+        """探测某个地址是不是面板：/auth/login 能出登录表单就算。
+
+        面板域名若也套了 Edge Node 门禁，先过一次再判断，否则会把门禁页
+        （HTML 200）当成「不是面板」而误杀。
+        """
         try:
             resp = self._request("GET", url + "/auth/login", "GET login")
         except requests.RequestException as exc:
             log(f"    {url} 不可用：{exc}")
             return False
-        if resp.status_code == 200 and "login_form" in resp.text:
+
+        text = resp.text or ""
+
+        # 该地址自己也要过门禁：临时切过去，用裸 socket 流程过一次
+        if "ui-uam-box" in text:
+            log(f"    {url} 有 Edge Node 门禁，先过一次")
+            saved = self.base_url
+            self.base_url = url.rstrip("/")
+            try:
+                status, headers, page = self._uam_fetch("/auth/login")
+                mm = re.match(r"HTTP/\d\.\d\s+(\d+)", status or "")
+                code = int(mm.group(1)) if mm else 0
+                if page:
+                    resp = _UamResp(text=page, status_code=code)
+                    text = page
+                elif code == 200:
+                    # 门禁没走完但站点本身回了 200：链路问题，不否决面板身份
+                    log(f"    {url} 门禁未走完，但站点可访问，暂认作面板")
+                    return True
+                else:
+                    log(f"    {url} 门禁未通过")
+                    return False
+            except (OSError, TimeoutError) as exc:
+                # 本机到该面板的链路不稳（EOF/超时）不代表它不是面板
+                log(f"    {url} 门禁阶段连接中断（{exc}），但站点已回 200，暂认作面板")
+                return True
+            finally:
+                self.base_url = saved
+
+        if resp.status_code == 200 and "login_form" in text:
             return True
+
+        # 面板域名也套 Edge Node 门禁时，本机链路未必稳（偶发 EOF/超时），
+        # 拿不到登录表单不等于不是面板。这里只要确认「该地址自己起了一个
+        # 独立站点（200 且有 HTML）」就先认下来，由登录阶段做最终判定。
+        if resp.status_code == 200 and "<title>" in text:
+            log(f"    {url} 可访问（带门禁），暂认作面板，登录阶段再确认")
+            return True
+
         log(f"    {url} 不是面板（{resp.status_code}）")
         return False
 
@@ -225,10 +299,134 @@ class CheckinClient:
         return self.discover_via_waf()
 
     # ---------- 第 2 步：过人机验证 ----------
+
+    def _uam_fetch(self, path="/", method="GET", extra=None, body=None, retries=25):
+        """走裸 socket 访问入口站，边过门禁边取页面。
+
+        Edge Node 门禁对**每一次 GET** 都可能重新发起（不是一次性 cookie 豁免），
+        而且只有裸 socket + 每次新连接才稳定通过，所以这里把
+        「GET -> 判门禁 -> 算 sum -> POST」整个循环包在这个方法里，
+        直到拿到非门禁页为止。
+
+        返回 (status_line, headers_list, body)。
+        """
+        import socket as _socket
+        import ssl as _ssl
+
+        parsed = urlparse(self.base_url)
+        host = parsed.hostname
+        is_https = (parsed.scheme or "https").lower() == "https"
+        port = parsed.port or (443 if is_https else 80)
+        ua = UA
+        jar = dict(self._uam_jar or {})
+
+        def one(method_, path_, cookie, extra_, body_):
+            last_exc = None
+            sock = None
+            for attempt in range(3):
+                try:
+                    raw_sock = _socket.create_connection((host, port), timeout=self.timeout)
+                    if is_https:
+                        ctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_CLIENT)
+                        ctx.check_hostname = False
+                        ctx.verify_mode = _ssl.CERT_NONE
+                        sock = ctx.wrap_socket(raw_sock, server_hostname=host)
+                    else:
+                        sock = raw_sock
+                    break
+                except (OSError, TimeoutError) as exc:
+                    last_exc = exc
+                    sock = None
+                    if attempt < 2:
+                        time.sleep(1.5)
+            if sock is None:
+                raise last_exc or OSError("connect failed")
+
+            hdrs = [f"{method_} {path_} HTTP/1.1", f"Host: {host}", f"User-Agent: {ua}",
+                    "Accept: text/html,application/xhtml+xml,*/*;q=0.8",
+                    "Accept-Language: zh-CN,zh;q=0.9", "Accept-Encoding: identity"]
+            if cookie:
+                hdrs.append(f"Cookie: {cookie}")
+            if extra_:
+                hdrs += extra_
+            if body_ is not None:
+                hdrs.append(f"Content-Length: {len(body_.encode())}")
+            hdrs.append("Connection: close")
+            buf = b""
+            try:
+                sock.sendall(("\r\n".join(hdrs) + "\r\n\r\n" + (body_ or "")).encode())
+                while True:
+                    chunk = sock.recv(65536)
+                    if not chunk:
+                        break
+                    buf += chunk
+                    if len(buf) > 4000000:
+                        break
+            except (OSError, TimeoutError) as exc:
+                log(f"    传输中断：{exc}")
+            finally:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+            text = buf.decode("utf-8", "replace")
+            head, _, bt = text.partition("\r\n\r\n")
+            lines = head.split("\r\n")
+            for line in lines:
+                mm = re.match(r"Set-Cookie:\s*([^=]+)=([^;]*)", line, re.I)
+                if mm:
+                    jar[mm.group(1).strip()] = mm.group(2).strip()
+            return (lines[0] if lines else ""), lines[1:], bt
+
+        for i in range(retries):
+            cookie = "; ".join(f"{k}={v}" for k, v in jar.items()) if jar else ""
+            status, headers, text = one(method, path, cookie, extra, body)
+
+            if "ui-uam-box" not in text:
+                # 非门禁页。两种都算成功：
+                #   1) 有 body（真实页面）
+                #   2) 空 body 但有 Location（303 跳转，面板就在 Location 里）
+                has_loc = any(h.lower().startswith("location:") for h in headers)
+                if text.strip() or has_loc:
+                    self._uam_jar = jar
+                    return status, headers, text
+                # 空且无 Location：服务端换发 cookie 的中间态，继续下一轮
+                continue
+
+            m_cpk = RE_UAM_CPK.search(text)
+            m_nonce = RE_UAM_NONCE.search(text)
+            if not (m_cpk and m_nonce):
+                continue
+            cpk = m_cpk.group(1)
+            nonce = int(m_nonce.group(1))
+            m_step = RE_UAM_STEP.search(text)
+            step = m_step.group(1) if m_step else "prev"
+            cval = jar.get(cpk)
+            if not cval:
+                continue
+
+            total = 0
+            for k, ch in enumerate(cval):
+                if re.match(r"[a-zA-Z0-9]", ch):
+                    total += ord(ch) * (nonce + k)
+
+            one("POST", path, f"{cpk}={cval}",
+                [f"X-GE-UA-Step: {step}",
+                 "Content-Type: application/x-www-form-urlencoded",
+                 f"Origin: {self.base_url}", f"Referer: {self.base_url}{path}"],
+                f"sum={total}&nonce={nonce}")
+
+        self._uam_jar = jar
+        return "", [], ""
+
     def pass_waf(self):
         """访问站点，必要时通过人机验证。
 
-        支持两类：
+        支持三类：
+
+        - **Edge Node UA 校验**（`ui-uam-box` 页，2026-12 起 cn.skyxcloud.cc
+          在用）：JS 里 cpk/step/nonce 明文可读，算法是 cookie 字符的加权和，
+          纯 HTTP 可复现。**cookie 只有 5 秒有效期**，必须预热连接后立刻提交。
 
         - **GoEdge WAF 滑动验证码**：页面里只有 `GOEDGE_WAF_CAPTCHA_ID` 隐藏字段
           与写死在 JS 里的 `nonce`，服务端只比对这两个值、不做轨迹校验，
@@ -240,6 +438,14 @@ class CheckinClient:
         """
         for _ in range(5):
             resp = self._request("GET", self.base_url + "/", "GET /")
+
+            # Edge Node UA 门禁：先于其它分支判断（它是 HTML 200 + 特定标记）
+            if "ui-uam-box" in (resp.text or ""):
+                log("  人机验证: Edge Node UA 校验（ui-uam-box）")
+                if self._uam_fetch("/"):
+                    log("  人机验证: Edge Node UA 校验通过")
+                    return True
+                return False
 
             # Cloudflare 挑战：识别出来就直接说明，不浪费后续尝试
             if self._is_cloudflare_challenge(resp):
@@ -319,8 +525,23 @@ class CheckinClient:
             return False
 
         for attempt in range(1, tries + 1):
-            # 先看有没有直接跳转
-            resp = self._request("GET", self.base_url + "/", "GET landing")
+            # Edge Node 门禁对每次 GET 都可能重新发起，所以这里统一走 _uam_fetch，
+            # 它内部会边过门禁边取页面，直到拿到非门禁内容。
+            if self._uam_jar is not None:
+                status, headers, landing = self._uam_fetch("/")
+                location = None
+                for ln in headers:
+                    if ln.lower().startswith("location:"):
+                        location = ln.split(":", 1)[1].strip()
+                        break
+                code = 0
+                mm = re.match(r"HTTP/\d\.\d\s+(\d+)", status or "")
+                if mm:
+                    code = int(mm.group(1))
+                resp = _UamResp(text=landing, status_code=code, location=location)
+            else:
+                resp = self._request("GET", self.base_url + "/", "GET landing")
+
             location = resp.headers.get("Location")
             if location and resp.status_code in (301, 302, 303, 307):
                 target = urljoin(self.base_url + "/", location).rstrip("/")
@@ -330,22 +551,39 @@ class CheckinClient:
                 log("  跳转目标不是面板")
 
             # 落地页的 continue 表单
-            nonce = RE_PAGE_NONCE.search(resp.text)
+            nonce = RE_PAGE_NONCE.search(resp.text or "")
             if not nonce:
                 log("  落地页: 没找到 nonce，也没找到跳转")
                 return False
 
-            resp = self._request(
-                "POST",
-                self.base_url + "/",
-                "POST continue",
-                headers={
-                    "Referer": self.base_url + "/",
-                    "Content-Type": "application/x-www-form-urlencoded",
-                    "Origin": self.base_url,
-                },
-                data={"action": "continue", "nonce": nonce.group(1)},
-            )
+            if self._uam_jar is not None:
+                status, headers, _ = self._uam_fetch(
+                    "/", "POST",
+                    extra=["Content-Type: application/x-www-form-urlencoded",
+                           f"Origin: {self.base_url}",
+                           f"Referer: {self.base_url}/"],
+                    body=f"action=continue&nonce={nonce.group(1)}",
+                )
+                loc = None
+                for ln in headers:
+                    if ln.lower().startswith("location:"):
+                        loc = ln.split(":", 1)[1].strip()
+                        break
+                mm = re.match(r"HTTP/\d\.\d\s+(\d+)", status or "")
+                code = int(mm.group(1)) if mm else 0
+                resp = _UamResp(text="", status_code=code, location=loc)
+            else:
+                resp = self._request(
+                    "POST",
+                    self.base_url + "/",
+                    "POST continue",
+                    headers={
+                        "Referer": self.base_url + "/",
+                        "Content-Type": "application/x-www-form-urlencoded",
+                        "Origin": self.base_url,
+                    },
+                    data={"action": "continue", "nonce": nonce.group(1)},
+                )
             if resp.status_code == 429:
                 log(f"  落地页: continue 被限流（429），第 {attempt}/{tries} 次")
             elif not resp.headers.get("Location"):

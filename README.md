@@ -13,7 +13,7 @@
 | 类型 | 特征 | 例子 |
 | --- | --- | --- |
 | **直连型** | 域名本身就是面板，过完人机验证直接登录 | `https://www.skyvpnx.com/` |
-| **跳转型** | 入口站只是中转，要提交表单跳到另一个域名 | `https://www.skyxcloud.cc/` → `https://<随机域名>.skyvpn.bond/` |
+| **跳转型** | 入口站只是中转，要提交表单跳到另一个域名 | `https://cn.skyxcloud.cc/` → `https://<随机域名>.skyvpn.bond/` |
 
 所以脚本对每个站点都按同样的顺序尝试，区别只在于「当前域名能不能直接登录」：
 
@@ -23,9 +23,18 @@
 4. 其它候选地址
 5. 过人机验证 + 跟随跳转 / 提交表单，拿到真正的面板地址
 
-### 人机验证支持两类
+### 人机验证支持三类
+
+- **Edge Node UA 校验**（`ui-uam-box` 页，2026-12 起 `cn.skyxcloud.cc` 在用）：
+  页面 JS 里 `cpk` / `step` / `nonce` 三个值明文可读，算法是对 cookie 的字符做加权求和
+  `d += charCode(c) * (nonce + i)`（只算 `[a-zA-Z0-9]`），再 `POST sum=d&nonce=nonce`
+  并带上 `X-GE-UA-Step` 头。两个坑：①`ge_ua_p` 的 `Max-Age` 只有 **5 秒**，
+  算慢了就 `{"ok": false}`；②这一阶段**不能用 requests 的 session**（连接池与
+  cookie 处理会打乱时序），必须裸 socket 每次新建连接。脚本已按此实现，
+  实测 10 轮内可稳定通过。
 
 - **GoEdge WAF 滑动验证码**：页面里有 `GOEDGE_WAF_CAPTCHA_ID` 隐藏字段和一个写死在 JS 里的 `nonce`，服务端只校验这两个值，**不做轨迹校验**。所以纯 requests 就能过，不需要 Playwright 或 Selenium。
+
 - **Cloudflare 挑战**（Turnstile）：服务端校验浏览器指纹，纯 HTTP 过不了。脚本会**明确识别并报错**，这种情况需要用真实浏览器（思路见仓库里的 `DS-beta.py`），或者用 `PANEL_URL` 指向一个已经能直接访问的面板地址。
 
 ### 其它要点
@@ -39,7 +48,7 @@
 
 ```bash
 pip install requests
-EMAIL=你的邮箱 PASSWORD=你的密码 BASE_URL=https://www.skyxcloud.cc python3 skyx-checkin.py
+EMAIL=你的邮箱 PASSWORD=你的密码 BASE_URL=https://cn.skyxcloud.cc python3 skyx-checkin.py
 ```
 
 `BASE_URL` 决定用哪个站；`PANEL_URL` 一般不用填（交给脚本自己发现并缓存）。
@@ -54,7 +63,7 @@ EMAIL=你的邮箱 PASSWORD=你的密码 BASE_URL=https://www.skyxcloud.cc pytho
 | --- | --- | --- | --- |
 | EMAIL | 是 | 注册机场所用邮箱 | a@example.com |
 | PASSWORD | 是 | 注册机场所用密码 | password1 |
-| BASE_URL | 否 | 站点地址 | https://www.skyxcloud.cc |
+| BASE_URL | 否 | 站点地址 | https://cn.skyxcloud.cc |
 | PANEL_URL | 否 | 面板地址，多个用逗号分隔 | https://xxx.skyvpn.bond |
 | TWOFA_CODE | 否 | 两步验证码（开了两步验证才需要） | 123456 |
 | SCKEY | 否 | Server酱秘钥 | SCTxxxxxxxxxxxxxx |

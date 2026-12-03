@@ -25,6 +25,7 @@ mock 复刻两种站点形态：
 """
 
 import json
+import re
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -101,6 +102,54 @@ class Handler(BaseHTTPRequestHandler):
             )
             return
 
+        # Edge Node UA 门禁：GET 回门禁页（每次带新 nonce），POST sum 正确才放行
+        if STATE["uam_gate"] and not STATE["uam_passed"]:
+            if path == "/" and self.command == "GET":
+                STATE["uam_rounds"] += 1
+                nonce = 1000 + STATE["uam_rounds"]
+                cookie = f"g{STATE['uam_rounds']}"
+                body = (
+                    '<!DOCTYPE html><html><head><title></title>'
+                    '<style>.ui-uam-box{}</style>'
+                    '<script type="text/javascript">'
+                    'var cpk = "ge_ua_p"\nvar step = "prev";\n'
+                    f'var nonce = {nonce};\n'
+                    '</script></head><body>'
+                    '<div class="ui-uam-box">Checking your browser</div>'
+                    '</body></html>'
+                ).encode()
+                self._send(200, body, {
+                    "Content-Type": "text/html; charset=utf-8",
+                    "Set-Cookie": f"ge_ua_p={cookie}; Path=/; Max-Age=5",
+                })
+                STATE["uam_cookie"] = cookie
+                STATE["uam_nonce"] = nonce
+                return
+            if path == "/" and self.command == "POST":
+                # 校验 sum 是否按 JS 公式算对
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length).decode("utf-8", "replace")
+                fields = {}
+                for kv in raw.split("&"):
+                    if "=" in kv:
+                        k, v = kv.split("=", 1)
+                        fields[k] = v
+                cookie = STATE.get("uam_cookie", "")
+                nonce = STATE.get("uam_nonce", 0)
+                expect = 0
+                for i, ch in enumerate(cookie):
+                    if re.match(r"[a-zA-Z0-9]", ch):
+                        expect += ord(ch) * (nonce + i)
+                ok = (fields.get("sum") == str(expect)
+                      and fields.get("nonce") == str(nonce)
+                      and self.headers.get("X-GE-UA-Step") == "prev")
+                if ok:
+                    STATE["uam_passed"] = True
+                    STATE["waf_passed"] = True  # 门禁通过等价于 WAF 已放行
+                self._send(200, b'{"ok": true}' if ok else b'{"ok": false}',
+                           {"Content-Type": "application/json"})
+                return
+
         # 入口站
         if STATE["direct_panel"]:
             if path == "/auth/login":
@@ -129,6 +178,24 @@ class Handler(BaseHTTPRequestHandler):
         host = self.headers.get("Host", "")
         on_panel = "localhost" in host
         fields = parse_qs(body)
+
+        # Edge Node UA 门禁的 POST：校验 sum/nonce/X-GE-UA-Step
+        if STATE["uam_gate"] and not STATE["uam_passed"] and path == "/" and not on_panel:
+            cookie = STATE.get("uam_cookie", "")
+            nonce = STATE.get("uam_nonce", 0)
+            expect = 0
+            for i, ch in enumerate(cookie):
+                if re.match(r"[a-zA-Z0-9]", ch):
+                    expect += ord(ch) * (nonce + i)
+            ok = (fields.get("sum", [""])[0] == str(expect)
+                  and fields.get("nonce", [""])[0] == str(nonce)
+                  and self.headers.get("X-GE-UA-Step") == "prev")
+            if ok:
+                STATE["uam_passed"] = True
+                STATE["waf_passed"] = True
+            self._send(200, b'{"ok": true}' if ok else b'{"ok": false}',
+                       {"Content-Type": "application/json"})
+            return
 
         if on_panel or STATE["direct_panel"]:
             if path.endswith("/auth/login"):
@@ -208,6 +275,10 @@ def fresh_state():
             "cloudflare": False,
             "continue_fail_until": 0,
             "continue_calls": 0,
+            # Edge Node UA 门禁（ui-uam-box）
+            "uam_gate": False,
+            "uam_passed": False,
+            "uam_rounds": 0,
         }
     )
 
@@ -373,5 +444,16 @@ if __name__ == "__main__":
     client9 = make()
     assert client9.resolve_panel() is False, "Cloudflare 挑战时不应判定成功"
     print("  断言通过：识别出 Cloudflare 挑战并明确失败")
+
+    # ---------- 9) Edge Node UA 门禁（ui-uam-box） ----------
+    print("\\n=== 9) Edge Node UA 门禁 ===")
+    fresh_state()
+    STATE["uam_gate"] = True
+    client11 = make()
+    ok11 = client11.resolve_panel()
+    assert ok11 is True, "Edge Node 门禁应能通过并拿到面板"
+    assert client11.panel_url == panel, f"面板地址不对: {client11.panel_url}"
+    assert STATE["uam_passed"] is True, "门禁未被标记为通过"
+    print(f"  断言通过：Edge Node 门禁通过（{STATE['uam_rounds']} 轮 GET），拿到 {client11.panel_url}")
 
     print("\n全部断言通过")
