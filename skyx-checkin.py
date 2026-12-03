@@ -71,6 +71,226 @@ def log(msg):
     print(msg, flush=True)
 
 
+# ===================== 防护体系策略 =====================
+#
+# 站点会换防护方案（GoEdge 滑块 → Edge Node UA 门禁 → 以后可能又是别的）。
+# 这里把每种防护做成一个独立策略类，新增防护只需再写一个类并注册，
+# 不用改主流程。识别顺序按 STRATEGIES 的注册顺序来。
+
+class WafStrategy:
+    """一种防护体系的处理策略。"""
+
+    name = "base"
+
+    def detect(self, client, resp):
+        """判断当前响应是不是这种防护。返回 True/False。"""
+        return False
+
+    def solve(self, client):
+        """尝试过防护。返回 True 表示已放行（或本来就不需要过）。"""
+        return False
+
+    def explain(self, client, resp):
+        """诊断用：说明为什么判断是/不是这种防护。"""
+        return ""
+
+
+class EdgeNodeUam(WafStrategy):
+    """Edge Node UA 校验（ui-uam-box 页面）。
+
+    2026-12 起 cn.skyxcloud.cc 在用。页面 JS 里 cpk/step/nonce 明文可读，
+    算法是 cookie 字符的加权和；ge_ua_p 的 Max-Age 只有 5 秒。
+    """
+
+    name = "edge-node-uam"
+
+    def detect(self, client, resp):
+        return "ui-uam-box" in (resp.text or "")
+
+    def solve(self, client):
+        status, headers, page = client._uam_fetch("/", retries=50)
+        return bool(page)
+
+    def explain(self, client, resp):
+        body = resp.text or ""
+        m = RE_UAM_CPK.search(body)
+        n = RE_UAM_NONCE.search(body)
+        return (f"页面含 ui-uam-box；cpk={'有' if m else '无'} "
+                f"nonce={'有' if n else '无'} len={len(body)}")
+
+
+class GoEdgeSlider(WafStrategy):
+    """GoEdge WAF 滑动验证码。
+
+    页面里有 GOEDGE_WAF_CAPTCHA_ID 隐藏字段与写死在 JS 里的 nonce，
+    服务端只比对这两个值、不做轨迹校验，纯 requests 就能过。
+    """
+
+    name = "goedge-slider"
+
+    def detect(self, client, resp):
+        loc = (resp.headers.get("Location") or "").lower()
+        if "captcha" in loc or "verify" in loc:
+            return True
+        return "GOEDGE_WAF_CAPTCHA_ID" in (resp.text or "")
+
+    def solve(self, client):
+        for _ in range(5):
+            resp = client._request("GET", client.base_url + "/", "GET /")
+            location = resp.headers.get("Location")
+            if not location:
+                return True  # 已经放行
+            captcha_url = urljoin(client.base_url + "/", location)
+            page = client._request("GET", captcha_url, "GET captcha").text
+            captcha_id = RE_CAPTCHA_ID.search(page)
+            nonce = RE_NONCE.search(page)
+            if not captcha_id or not nonce:
+                log("  滑动验证: 页面结构变了，无法解析参数")
+                return False
+            resp = client._request(
+                "POST", captcha_url, "POST captcha",
+                headers={"Referer": captcha_url,
+                         "Content-Type": "application/x-www-form-urlencoded",
+                         "Origin": client.base_url},
+                data={"GOEDGE_WAF_CAPTCHA_ID": captcha_id.group(1),
+                      "nonce": nonce.group(1)},
+            )
+            if resp.status_code in (302, 303):
+                return True
+        return False
+
+    def explain(self, client, resp):
+        return f"跳转 Location={resp.headers.get('Location') or '无'}"
+
+
+class CloudflareChallenge(WafStrategy):
+    """Cloudflare 挑战（Turnstile 等）。
+
+    服务端校验浏览器指纹与 JS 计算结果，纯 HTTP 过不了。
+    识别出来只为给明确报错，不盲目重试。
+    """
+
+    name = "cloudflare"
+
+    def detect(self, client, resp):
+        return client._is_cloudflare_challenge(resp)
+
+    def solve(self, client):
+        log("  可以改用 PANEL_URL 指向已通过验证的面板地址")
+        return False
+
+    def explain(self, client, resp):
+        return (f"cf-mitigated={resp.headers.get('cf-mitigated')} "
+                f"server={resp.headers.get('server')}")
+
+
+class DirectPass(WafStrategy):
+    """没有防护：直接拿到正常页面（有 title、不是挑战页、无跳转）。
+
+    注意不能只看「200 且无 Location」——未知的新防护页也满足这个条件，
+    会被误判成「无防护」直接放行，反而掩盖了真正的问题。所以这里额外
+    要求页面看起来是个正常站点页（有 title 且不含明显的挑战标记）。
+    """
+
+    name = "direct"
+
+    CHALLENGE_HINTS = ("verify", "captcha", "challenge", "checking your browser",
+                       "请完成验证", "人机验证", "安全验证")
+
+    def detect(self, client, resp):
+        if resp.status_code != 200 or resp.headers.get("Location"):
+            return False
+        body = resp.text or ""
+        if not body.strip():
+            return False
+        if not re.search(r"<title", body, re.I):
+            return False
+        low = body.lower()
+        if any(h in low for h in self.CHALLENGE_HINTS):
+            return False
+        return True
+
+    def solve(self, client):
+        return True
+
+
+# 注册顺序 = 识别优先级。具体特征在前，兜底在后。
+STRATEGIES = [
+    EdgeNodeUam(),
+    GoEdgeSlider(),
+    CloudflareChallenge(),
+    DirectPass(),
+]
+
+
+def detect_strategy(client, resp=None):
+    """识别当前站点用的是哪种防护。返回 (strategy, resp)。"""
+    if resp is None:
+        resp = client._request("GET", client.base_url + "/", "GET /")
+    for st in STRATEGIES:
+        try:
+            if st.detect(client, resp):
+                return st, resp
+        except Exception as exc:
+            log(f"  [探测] 策略 {st.name} 判定异常：{exc}")
+    return None, resp
+
+
+def diagnose(client, resp, history=None):
+    """三轮失败后做诊断：说清楚是页面不对、防护不对、还是别的。
+
+    只做只读分析，不改任何状态。
+    """
+    log("")
+    log("========== 失败诊断 ==========")
+    body = resp.text or ""
+    log(f"  响应状态: {resp.status_code}")
+    log(f"  响应长度: {len(body)}")
+    log(f"  Location : {resp.headers.get('Location') or '（无）'}")
+    log(f"  Server   : {resp.headers.get('server') or '（无）'}")
+
+    # 逐一说明每种策略为什么不匹配
+    log("  各策略判定:")
+    for st in STRATEGIES:
+        try:
+            hit = st.detect(client, resp)
+            detail = st.explain(client, resp)
+        except Exception as exc:
+            hit, detail = False, f"异常 {exc}"
+        log(f"    {st.name:18} {'命中' if hit else '不匹配'}  {detail[:110]}")
+
+    # 页面骨架：判断是不是结构变了
+    title = re.search(r"<title[^>]*>([^<]*)</title>", body, re.I)
+    log(f"  页面标题: {title.group(1) if title else '（无 title）'}")
+    forms = re.findall(r'<form[^>]*>', body, re.I)
+    log(f"  表单数量: {len(forms)}")
+    for f in forms[:3]:
+        log(f"    {f[:120]}")
+    hidden = re.findall(r'<input[^>]*type=["\']hidden["\'][^>]*>', body, re.I)
+    log(f"  隐藏字段: {len(hidden)}")
+    for h in hidden[:5]:
+        log(f"    {h[:120]}")
+
+    # 关键 cookie
+    try:
+        names = sorted({c.name for c in client._session_for(client.base_url).cookies})
+        log(f"  当前 cookie: {names}")
+    except Exception:
+        pass
+
+    # 结论
+    if not body.strip():
+        log("  结论: 响应为空，多半是连接/限流问题，不是页面结构问题")
+    elif title and "uam" not in body and not forms:
+        log("  结论: 页面既不是已知挑战页也没有表单，可能站点换了结构或换了防护")
+    elif forms:
+        log("  结论: 页面有表单，可能是新形态的落地页，需要适配解析逻辑")
+    else:
+        log("  结论: 未识别的页面，请把上面输出贴出来以便新增策略")
+    log("==============================")
+    log("")
+
+
 class _UamResp:
     """把裸 socket 拿到的响应包成和 requests.Response 近似的接口。
 
@@ -193,14 +413,18 @@ class CheckinClient:
                     continue
                 log(f"  [{tag}] {method} {url} -> {resp.status_code}")
                 return resp
-            except requests.RequestException as exc:
+            except (requests.RequestException, OSError, TimeoutError) as exc:
                 last = exc
                 log(f"  [{tag}] 连接失败（第 {attempt + 1} 次）：{exc}")
                 time.sleep(backoff)
                 backoff = min(backoff * 2, 30)
         if isinstance(last, requests.Response):
             return last
-        raise last
+        if isinstance(last, requests.RequestException):
+            raise last
+        # 非 requests 异常（裸 socket 的 OSError/TimeoutError）归一成 requests 异常，
+        # 让上层统一按「网络不可用」处理。
+        raise requests.RequestException(str(last))
 
     # ---------- 面板地址探测 ----------
     def _looks_like_panel(self, url):
@@ -213,6 +437,9 @@ class CheckinClient:
             resp = self._request("GET", url + "/auth/login", "GET login")
         except requests.RequestException as exc:
             log(f"    {url} 不可用：{exc}")
+            return False
+        except (OSError, TimeoutError) as exc:
+            log(f"    {url} 连接异常：{exc}")
             return False
 
         text = resp.text or ""
@@ -247,10 +474,16 @@ class CheckinClient:
             return True
 
         # 面板域名也套 Edge Node 门禁时，本机链路未必稳（偶发 EOF/超时），
-        # 拿不到登录表单不等于不是面板。这里只要确认「该地址自己起了一个
-        # 独立站点（200 且有 HTML）」就先认下来，由登录阶段做最终判定。
-        if resp.status_code == 200 and "<title>" in text:
-            log(f"    {url} 可访问（带门禁），暂认作面板，登录阶段再确认")
+        # 拿不到登录表单不等于不是面板。但**不能见 200 就认**——未知的新防护页
+        # 也是 200 + title，那样会把任何拦截页当成面板。所以只在这种情况放宽：
+        #   · 页面确实是面板的样子（有登录相关字样）
+        #   · 或者我们刚在同域名上成功过了 Edge Node 门禁（_uam_jar 已建立）
+        panel_hints = ("login", "auth", "panel", "dashboard", "user", "登录", "密码")
+        looks_like_site = any(h in text.lower() for h in panel_hints)
+        just_passed_gate = bool(self._uam_jar) and resp.status_code == 200
+
+        if resp.status_code == 200 and "<title>" in text and (looks_like_site or just_passed_gate):
+            log(f"    {url} 可访问，暂认作面板，登录阶段再确认")
             return True
 
         log(f"    {url} 不是面板（{resp.status_code}）")
@@ -457,79 +690,32 @@ class CheckinClient:
         return "", [], ""
 
     def pass_waf(self):
-        """访问站点，必要时通过人机验证。
+        """识别当前站点用哪种防护，再交给对应策略过。
 
-        支持三类：
-
-        - **Edge Node UA 校验**（`ui-uam-box` 页，2026-12 起 cn.skyxcloud.cc
-          在用）：JS 里 cpk/step/nonce 明文可读，算法是 cookie 字符的加权和，
-          纯 HTTP 可复现。**cookie 只有 5 秒有效期**，必须预热连接后立刻提交。
-
-        - **GoEdge WAF 滑动验证码**：页面里只有 `GOEDGE_WAF_CAPTCHA_ID` 隐藏字段
-          与写死在 JS 里的 `nonce`，服务端只比对这两个值、不做轨迹校验，
-          所以纯 requests 就能过。
-
-        - **Cloudflare 挑战**（Turnstile 等）：服务端会校验浏览器指纹与
-          JS 计算结果，纯 HTTP 过不了。这种情况脚本会明确报出来，
-          需要改用真实浏览器（见仓库里的 DS-beta.py 思路）。
+        防护体系会变（GoEdge 滑块 → Edge Node UA 门禁 → ...），所以这里
+        不写死判断顺序，而是由 STRATEGIES 注册表按特征识别，命中哪个就
+        用哪个策略过。新增防护只需在 STRATEGIES 里加一个类。
         """
-        for _ in range(5):
-            resp = self._request("GET", self.base_url + "/", "GET /")
+        resp = self._request("GET", self.base_url + "/", "GET /")
+        strategy, resp = detect_strategy(self, resp)
 
-            # Edge Node UA 门禁：先于其它分支判断（它是 HTML 200 + 特定标记）
-            if "ui-uam-box" in (resp.text or ""):
-                log("  人机验证: Edge Node UA 校验（ui-uam-box）")
-                status, headers, page = self._uam_fetch("/")
-                if page:
-                    log("  人机验证: Edge Node UA 校验通过")
-                    return True
-                log("  人机验证: Edge Node UA 校验未通过（没拿到落地页）")
-                return False
+        if strategy is None:
+            log("  人机验证: 未识别出防护类型，按无防护处理")
+            return True
 
-            # Cloudflare 挑战：识别出来就直接说明，不浪费后续尝试
-            if self._is_cloudflare_challenge(resp):
-                log("  人机验证: 遇到 Cloudflare 挑战（需真实浏览器，纯 HTTP 过不了）")
-                log("            可以改用 PANEL_URL 指向已通过验证的面板地址")
-                return False
+        log(f"  人机验证: 识别为 {strategy.name}")
+        if strategy.solve(self):
+            log(f"  人机验证: {strategy.name} 已通过")
+            return True
 
-            location = resp.headers.get("Location")
-            if not location:
-                log("  人机验证: 直接放行")
-                return True
-
-            # 其它站点可能用别的跳转路径，只要 Location 里有验证码特征就继续处理
-            if "captcha" not in location.lower() and "verify" not in location.lower():
-                log(f"  人机验证: 未知跳转 {location[:70]}")
-                return False
-
-            log(f"  人机验证: 需要滑动验证 -> {location[:70]}")
-            captcha_url = urljoin(self.base_url + "/", location)
-            page = self._request("GET", captcha_url, "GET captcha").text
-
-            captcha_id = RE_CAPTCHA_ID.search(page)
-            nonce = RE_NONCE.search(page)
-            if not captcha_id or not nonce:
-                log("  人机验证: 页面结构变了，无法解析验证参数")
-                return False
-
-            resp = self._request(
-                "POST",
-                captcha_url,
-                "POST captcha",
-                headers={
-                    "Referer": captcha_url,
-                    "Content-Type": "application/x-www-form-urlencoded",
-                    "Origin": self.base_url,
-                },
-                data={
-                    "GOEDGE_WAF_CAPTCHA_ID": captcha_id.group(1),
-                    "nonce": nonce.group(1),
-                },
-            )
-            if resp.status_code in (302, 303):
-                log("  人机验证: 滑动验证通过")
-                return True
-            log(f"  人机验证: 未通过（{resp.status_code}），重试")
+        log(f"  人机验证: {strategy.name} 未通过")
+        # 过不去时重新取一次页面再诊断——策略内部可能已经改过会话状态，
+        # 用旧 resp 诊断会看到过期的内容。
+        try:
+            fresh = self._request("GET", self.base_url + "/", "GET / (诊断)")
+        except Exception:
+            fresh = resp
+        diagnose(self, fresh)
         return False
 
     @staticmethod
@@ -567,6 +753,7 @@ class CheckinClient:
         # 而且 requests 与裸 socket 两套连接状态不能混用。所以这里清掉残留状态，
         # 让 _uam_fetch 从头走一遍完整的门禁循环。
         self._uam_jar = None
+        parse_fail = 0
 
         for attempt in range(1, tries + 1):
             # Edge Node 门禁对每次 GET 都可能重新发起，所以这里统一走 _uam_fetch，
@@ -599,7 +786,17 @@ class CheckinClient:
                     f"门禁页={'ui-uam-box' in (resp.text or '')}）")
                 if snippet:
                     log(f"  落地页内容: {snippet}")
-                return False
+                # 连续三轮都解析不出落地页 → 做一次诊断，说清到底卡在哪
+                parse_fail += 1
+                if parse_fail >= 3:
+                    log("  连续 3 轮拿不到落地页，开始诊断")
+                    diagnose(self, resp)
+                    return False
+                if attempt < tries:
+                    wait = random.uniform(2, 12)
+                    log(f"  {wait:.0f}s 后再试")
+                    time.sleep(wait)
+                continue
 
             status, headers, _ = self._uam_fetch(
                 "/", "POST",

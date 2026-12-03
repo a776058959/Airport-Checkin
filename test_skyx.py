@@ -102,6 +102,13 @@ class Handler(BaseHTTPRequestHandler):
             )
             return
 
+        # 未知防护：既无 ui-uam-box、也不是已知挑战页、也不像正常站点
+        if STATE.get("unknown_waf"):
+            self._send(200, b'<html><head><title>blocked</title></head>'
+                            b'<body><div id="x">no challenge marker here</div>'
+                            b'</body></html>', {"Content-Type": "text/html"})
+            return
+
         # Edge Node UA 门禁：GET 回门禁页（每次带新 nonce），POST sum 正确才放行
         if STATE["uam_gate"] and not STATE["uam_passed"]:
             if path == "/" and self.command == "GET":
@@ -279,6 +286,8 @@ def fresh_state():
             "uam_gate": False,
             "uam_passed": False,
             "uam_rounds": 0,
+            # 未知防护类型：回一个既不是已知挑战页、也不像正常站点的页面
+            "unknown_waf": False,
         }
     )
 
@@ -455,5 +464,14 @@ if __name__ == "__main__":
     assert client11.panel_url == panel, f"面板地址不对: {client11.panel_url}"
     assert STATE["uam_passed"] is True, "门禁未被标记为通过"
     print(f"  断言通过：Edge Node 门禁通过（{STATE['uam_rounds']} 轮 GET），拿到 {client11.panel_url}")
+
+    # ---------- 10) 未知防护类型：应识别为未匹配并触发诊断 ----------
+    print("\\n=== 10) 未知防护类型 ===")
+    fresh_state()
+    STATE["unknown_waf"] = True
+    client12 = make()
+    ok12 = client12.resolve_panel()
+    assert ok12 is False, "未知防护不应被当成通过"
+    print("  断言通过：未知防护未被误判为放行")
 
     print("\n全部断言通过")

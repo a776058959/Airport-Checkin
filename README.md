@@ -23,19 +23,37 @@
 4. 其它候选地址
 5. 过人机验证 + 跟随跳转 / 提交表单，拿到真正的面板地址
 
-### 人机验证支持三类
+### 人机验证：策略式，识别到哪种就用哪种
 
-- **Edge Node UA 校验**（`ui-uam-box` 页，2026-12 起 `cn.skyxcloud.cc` 在用）：
-  页面 JS 里 `cpk` / `step` / `nonce` 三个值明文可读，算法是对 cookie 的字符做加权求和
-  `d += charCode(c) * (nonce + i)`（只算 `[a-zA-Z0-9]`），再 `POST sum=d&nonce=nonce`
-  并带上 `X-GE-UA-Step` 头。两个坑：①`ge_ua_p` 的 `Max-Age` 只有 **5 秒**，
-  算慢了就 `{"ok": false}`；②这一阶段**不能用 requests 的 session**（连接池与
-  cookie 处理会打乱时序），必须裸 socket 每次新建连接。脚本已按此实现，
-  实测 10 轮内可稳定通过。
+站点会换防护方案，所以脚本不写死判断顺序，而是**先识别当前是哪种防护，再交给对应策略去处理**。
+每种防护是一个独立策略类，注册在 `STRATEGIES` 里（按特征具体程度排序）：
 
-- **GoEdge WAF 滑动验证码**：页面里有 `GOEDGE_WAF_CAPTCHA_ID` 隐藏字段和一个写死在 JS 里的 `nonce`，服务端只校验这两个值，**不做轨迹校验**。所以纯 requests 就能过，不需要 Playwright 或 Selenium。
+| 策略 | 识别特征 | 说明 |
+| --- | --- | --- |
+| `edge-node-uam` | 页面含 `ui-uam-box` | Edge Node UA 校验，见下 |
+| `goedge-slider` | `Location` 含 captcha/verify，或页面含 `GOEDGE_WAF_CAPTCHA_ID` | GoEdge 滑动验证码，弱校验，纯 HTTP 可过 |
+| `cloudflare` | `cf-mitigated: challenge` / `server: cloudflare` / `Just a moment...` | Turnstile，纯 HTTP 过不了，只做明确报错 |
+| `direct` | 200、无跳转、有 `<title>`、不含挑战字样 | 没有防护 |
 
-- **Cloudflare 挑战**（Turnstile）：服务端校验浏览器指纹，纯 HTTP 过不了。脚本会**明确识别并报错**，这种情况需要用真实浏览器（思路见仓库里的 `DS-beta.py`），或者用 `PANEL_URL` 指向一个已经能直接访问的面板地址。
+**`edge-node-uam` 细节**（2026-12 起 `cn.skyxcloud.cc` 在用）：
+页面 JS 里 `cpk` / `step` / `nonce` 明文可读，算法是对 cookie 字符做加权求和
+`d += charCode(c) * (nonce + i)`（只算 `[a-zA-Z0-9]`），再 `POST sum=d&nonce=nonce`
+并带上 `X-GE-UA-Step` 头。三个坑：
+① `ge_ua_p` 的 `Max-Age` 只有 **5 秒**，算慢了就是 `{"ok": false}`；
+② 这一阶段**不能用 requests 的 session**（连接池与 cookie 处理会打乱时序），必须裸 socket 每次新建连接；
+③ 门禁通过后每次 GET 仍可能重新下发门禁页，并会返回 `Content-Length: 0` 的中间态，
+需要渐进退避（连续空 10 轮睡 20 秒让限流窗口过去）。
+
+**新增防护怎么做**：在 `STRATEGIES` 前写一个继承 `WafStrategy` 的类，实现
+`detect()`（怎么认出来）、`solve()`（怎么过）、`explain()`（诊断时怎么说明），
+然后加进 `STRATEGIES` 列表即可，主流程不用动。
+
+### 连续失败会自动诊断
+
+`pass_waf` 过不去、或连续 3 轮拿不到落地页时，会打印一份诊断报告：
+响应状态/长度/Location/Server、**每种策略为什么匹配或不匹配**、页面标题、
+表单与隐藏字段、当前 cookie，最后给出一句结论（是空响应、页面换了结构、
+还是新形态的落地页）。把这段输出贴出来就能判断该加哪种策略。
 
 ### 其它要点
 
